@@ -1,46 +1,112 @@
-import json
-import base64
-from config import VAULT_FILE, AES_GCM_TAG_LEN
+"""Vault file format and atomic storage.
 
-def save_encrypted_blob(ciphertext_and_tag: bytes, nonce: bytes) -> None:
-    """
-    Save one AES-GCM blob per line as JSON with separate base64 nonce, ciphertext, tag.
-    """
-    if not VAULT_FILE.parent.exists():
-        VAULT_FILE.parent.mkdir(parents=True, exist_ok=True)
+Current format (version 2) is a single AEAD-encrypted JSON document::
 
-    if len(ciphertext_and_tag) < AES_GCM_TAG_LEN:
-        raise ValueError("ciphertext too short")
-
-    ciphertext = ciphertext_and_tag[:-AES_GCM_TAG_LEN]
-    tag = ciphertext_and_tag[-AES_GCM_TAG_LEN:]
-
-    payload = {
-        "nonce": base64.b64encode(nonce).decode('ascii'),
-        "ciphertext": base64.b64encode(ciphertext).decode('ascii'),
-        "tag": base64.b64encode(tag).decode('ascii')
+    {
+      "version": 2,
+      "nonce": "...",
+      "ciphertext": "...",   # AES-256-GCM of the JSON entry list
+      "updated_at": "..."
     }
-    with VAULT_FILE.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
-def load_all_blobs() -> list:
-    """Return list of payload dicts (nonce/ciphertext/tag) from vault file (one JSON per line)."""
-    blobs = []
-    if not VAULT_FILE.exists():
-        return blobs
-    with VAULT_FILE.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            blobs.append(json.loads(line))
-    return blobs
+Encrypting the whole document gives confidentiality *and* integrity for the
+entry set: deleting, reordering, replaying, or swapping individual entries is
+detected by the AEAD tag.  The legacy format (one encrypted JSON blob per line)
+is still readable so existing vaults can be migrated.
+"""
 
-def overwrite_blobs(blobs: list) -> None:
-    """Overwrite vault file with given list of payload dicts."""
-    with VAULT_FILE.open("w", encoding="utf-8") as f:
-        for b in blobs:
-            f.write(json.dumps(b, ensure_ascii=False) + "\n")
+from __future__ import annotations
 
-def vault_exists() -> bool:
-    return VAULT_FILE.exists()
+import json
+from pathlib import Path
+from typing import Any
+
+from config import (
+    MAX_VAULT_FILE_BYTES,
+    VAULT_FILE,
+    VAULT_FORMAT_VERSION,
+)
+from core.errors import StorageError, VaultCorruptedError
+from core.storage import atomic_write_json, read_bytes, secure_mkdir
+
+_LEGACY_FIELDS = ("nonce", "ciphertext", "tag")
+
+
+def vault_exists(vault_file: Path | None = None) -> bool:
+    return (Path(vault_file) if vault_file is not None else VAULT_FILE).exists()
+
+
+def detect_vault_format(vault_file: Path | None = None) -> tuple[str, Any]:
+    """Return ``("empty" | "v2" | "legacy", payload)``.
+
+    Raises VaultCorruptedError for any malformed or ambiguous content; the
+    caller must never treat a corrupt vault as empty.
+    """
+    path = Path(vault_file) if vault_file is not None else VAULT_FILE
+    if not path.exists():
+        return "empty", None
+    try:
+        raw = read_bytes(path, max_bytes=MAX_VAULT_FILE_BYTES)
+    except StorageError as exc:
+        raise VaultCorruptedError(f"Could not read vault: {exc}") from exc
+    if not raw.strip():
+        return "empty", None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VaultCorruptedError("Vault file is not UTF-8 text.") from exc
+
+    # Current format is a single JSON object.
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("version") == VAULT_FORMAT_VERSION:
+        _validate_v2_document(parsed)
+        return "v2", parsed
+
+    # Legacy format: one JSON object per line, each with nonce/ciphertext/tag.
+    blobs: list[dict] = []
+    for line_number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            blob = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise VaultCorruptedError(
+                f"Vault line {line_number} is not valid JSON."
+            ) from exc
+        if not isinstance(blob, dict) or not all(key in blob for key in _LEGACY_FIELDS):
+            raise VaultCorruptedError(
+                f"Vault line {line_number} is not a recognised encrypted blob."
+            )
+        blobs.append(blob)
+    if not blobs:
+        return "empty", None
+    return "legacy", blobs
+
+
+def _validate_v2_document(document: dict) -> None:
+    if document.get("version") != VAULT_FORMAT_VERSION:
+        raise VaultCorruptedError("Unsupported vault format version.")
+    for field in ("nonce", "ciphertext", "updated_at"):
+        if not isinstance(document.get(field), str) or not document[field]:
+            raise VaultCorruptedError(f"Vault document is missing {field}.")
+    if "tag" in document:
+        raise VaultCorruptedError("Vault document mixes legacy and current fields.")
+
+
+def save_vault_document(document: dict, vault_file: Path | None = None) -> None:
+    path = Path(vault_file) if vault_file is not None else VAULT_FILE
+    _validate_v2_document(document)
+    secure_mkdir(path.parent)
+    # Keep the previous vault as vault.data.bak.  It is encrypted with the same
+    # vault key and is useful for crash/corruption recovery.
+    atomic_write_json(path, document, backup=True)
+
+
+def load_legacy_blobs(vault_file: Path | None = None) -> list[dict]:
+    kind, payload = detect_vault_format(vault_file)
+    if kind != "legacy":
+        raise VaultCorruptedError("Vault is not in the legacy format.")
+    return payload

@@ -12,7 +12,11 @@ password_manager/data/
 # Python cache
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+.coverage
 
 # Virtual environment (if any)
 venv/
+.venv/
 .myenv/
